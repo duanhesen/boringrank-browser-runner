@@ -45,6 +45,15 @@ const AiConfigSchema = z
   })
   .optional();
 
+const VaultAccountSchema = z
+  .object({
+    email: z.string().min(3),
+    password: z.string().min(1),
+    username: z.string().optional(),
+    purpose: z.string().optional(),
+  })
+  .optional();
+
 const RunSubmitSchema = z.object({
   siteId: z.string().min(1),
   siteDomain: z.string().min(3),
@@ -52,6 +61,7 @@ const RunSubmitSchema = z.object({
   submitUrl: z.string().optional(),
   materials: MaterialsSchema,
   aiConfig: AiConfigSchema,
+  vaultAccount: VaultAccountSchema,
 });
 
 const InteractSchema = z.object({
@@ -66,6 +76,7 @@ const InteractSchema = z.object({
 
 type MaterialsInput = z.infer<typeof MaterialsSchema>;
 type AiConfigInput = z.infer<typeof AiConfigSchema>;
+type VaultAccountInput = z.infer<typeof VaultAccountSchema>;
 
 interface LiveTab {
   tabId: string;
@@ -75,6 +86,7 @@ interface LiveTab {
   page: Page;
   materials: MaterialsInput;
   aiConfig?: AiConfigInput;
+  vaultAccount?: VaultAccountInput;
   filledFields: Record<string, string>;
   logs: string[];
   createdAt: number;
@@ -184,8 +196,8 @@ async function getOrCreateSiteContext(siteId: string): Promise<BrowserContext> {
   return p;
 }
 
-async function captureJpegFrame(page: Page, quality = 68): Promise<string> {
-  const buf = await page.screenshot({ type: "jpeg", quality, fullPage: false, timeout: 12000 });
+async function captureJpegFrame(page: Page, quality = 54): Promise<string> {
+  const buf = await page.screenshot({ type: "jpeg", quality, fullPage: false, timeout: 10000 });
   return buf.toString("base64");
 }
 
@@ -315,6 +327,7 @@ interface PageInspection {
   }>;
   submitButtons: Array<{ idx: number; text: string }>;
   sameDomainSubmitLinks: Array<{ href: string; text: string; score: number }>;
+  sameDomainAuthLinks: Array<{ href: string; text: string; kind: "signup" | "login"; score: number }>;
   visibleText: string;
 }
 
@@ -422,14 +435,14 @@ async function inspectCurrentPage(page: Page, targetRootDomain: string): Promise
       return { idx, text };
     });
 
-    // 4. Login wall detection
+    // 4. Login / Account-required wall detection
     const hasPasswordInput = fields.some((f) => f.type === "password");
     const nonAuthFields = fields.filter((f) => !["password", "checkbox", "radio"].includes(f.type));
     const isAuthUrl = /\/(login|signin|sign-in|auth|oauth|register|signup|sign-up|sso)\b|accounts\.google\.com|github\.com\/login/i.test(urlLower);
     const requiresLogin =
       isAuthUrl ||
-      (hasPasswordInput && nonAuthFields.length <= 2) ||
-      (/sign in to submit|log in to submit|login required|create an account to submit|please sign in|continue with google|continue with github/i.test(lowerText) &&
+      (hasPasswordInput && nonAuthFields.length <= 3) ||
+      (/sign in to submit|log in to submit|login required|account is required|create an account|go to our sign up|please sign in|continue with google|continue with github/i.test(lowerText) &&
         nonAuthFields.length < 2);
 
     // 5. Paid-only wall detection
@@ -489,6 +502,49 @@ async function inspectCurrentPage(page: Page, targetRootDomain: string): Promise
     }
     links.sort((a, b) => b.score - a.score);
 
+    // 7. Strict SAME-ROOT-DOMAIN Sign-Up / Login link discovery (for autonomous Vault registration/login!)
+    const authLinks: Array<{ href: string; text: string; kind: "signup" | "login"; score: number }> = [];
+    const seenAuth = new Set<string>();
+    for (const a of Array.from(document.querySelectorAll("a[href]"))) {
+      const hrefAttr = a.getAttribute("href") || "";
+      if (!hrefAttr || hrefAttr.startsWith("#") || hrefAttr.startsWith("mailto:") || hrefAttr.startsWith("javascript:")) continue;
+      let abs = "";
+      try {
+        abs = new URL(hrefAttr, window.location.href).toString();
+      } catch {
+        continue;
+      }
+      let host = "";
+      let pathname = "";
+      try {
+        const u = new URL(abs);
+        host = u.hostname.toLowerCase().replace(/^www\./, "");
+        pathname = u.pathname.toLowerCase();
+      } catch {
+        continue;
+      }
+      if (host !== rootDom && !host.endsWith(`.${rootDom}`)) continue;
+      if (badSubdomain.test(host)) continue;
+      if (seenAuth.has(abs)) continue;
+      const text = (a.textContent || "").replace(/\s+/g, " ").trim();
+      const textLow = text.toLowerCase();
+
+      let kind: "signup" | "login" | null = null;
+      let score = 0;
+      if (/\/(signup|sign-up|register|join|create-account)\b/i.test(pathname) || /^(sign up|register|create account|join|get started)$/i.test(textLow)) {
+        kind = "signup";
+        score = 80 + (/\/(signup|sign-up|register)\b/i.test(pathname) ? 20 : 0);
+      } else if (/\/(login|signin|sign-in|auth)\b/i.test(pathname) || /^(log in|login|sign in|signin)$/i.test(textLow)) {
+        kind = "login";
+        score = 60 + (/\/(login|signin|sign-in)\b/i.test(pathname) ? 20 : 0);
+      }
+      if (kind && score >= 60) {
+        seenAuth.add(abs);
+        authLinks.push({ href: abs, text: text.slice(0, 40), kind, score });
+      }
+    }
+    authLinks.sort((a, b) => b.score - a.score);
+
     return {
       url: window.location.href,
       title: document.title || "",
@@ -501,9 +557,180 @@ async function inspectCurrentPage(page: Page, targetRootDomain: string): Promise
       fields,
       submitButtons,
       sameDomainSubmitLinks: links.slice(0, 6),
+      sameDomainAuthLinks: authLinks.slice(0, 6),
       visibleText: bodyText,
     };
   }, targetRootDomain);
+}
+
+/** Wait briefly for transient JS-only Cloudflare checks ("Performing security verification" / "Just a moment...") to auto-pass */
+async function waitOutTransientChallenge(page: Page, targetRoot: string, logs: string[]): Promise<PageInspection> {
+  let insp = await inspectCurrentPage(page, targetRoot);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const isTransientJs =
+      insp.hasCaptcha &&
+      /performing security verification|just a moment|checking your browser/i.test(`${insp.title} ${insp.visibleText}`) &&
+      insp.fields.length === 0;
+    if (!isTransientJs) break;
+    logs.push(`Waiting for automatic security check to finish (${attempt + 1}/2)…`);
+    await page.waitForTimeout(2600);
+    insp = await inspectCurrentPage(page, targetRoot);
+    if (!insp.hasCaptcha) {
+      logs.push(`Security verification passed automatically → ${insp.url}`);
+      break;
+    }
+  }
+  return insp;
+}
+
+/** Autonomously fill & submit Sign-Up or Login forms using the user's authorized Vault account */
+async function tryAutoAuthWithVault(
+  page: Page,
+  targetRoot: string,
+  vault: VaultAccountInput | undefined,
+  materials: MaterialsInput,
+  logs: string[]
+): Promise<{ attempted: boolean; authenticated: boolean; pausedReason?: string }> {
+  if (!vault?.email || !vault?.password) return { attempted: false, authenticated: false };
+
+  let insp = await inspectCurrentPage(page, targetRoot);
+  const hasPasswordNow = insp.fields.some((f) => f.type === "password");
+  const needsAuthNav = !hasPasswordNow && (insp.requiresLogin || insp.sameDomainAuthLinks.length > 0);
+
+  if (!hasPasswordNow && !needsAuthNav) return { attempted: false, authenticated: false };
+
+  // Prefer signup first (for new directories), fallback to login
+  const signupLink = insp.sameDomainAuthLinks.find((l) => l.kind === "signup");
+  const loginLink = insp.sameDomainAuthLinks.find((l) => l.kind === "login");
+
+  const fillAndSubmitAuthForm = async (mode: "signup" | "login"): Promise<"ok" | "already_exists" | "captcha" | "no_form"> => {
+    insp = await waitOutTransientChallenge(page, targetRoot, logs);
+    const pwFields = insp.fields.filter((f) => f.type === "password");
+    if (pwFields.length === 0) return "no_form";
+
+    const cleanUser =
+      (vault.username || materials.title || vault.email.split("@")[0])
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, "")
+        .slice(0, 18) || "founder";
+
+    let filled = 0;
+    for (const f of insp.fields) {
+      const meta = `${f.name} ${f.id} ${f.placeholder} ${f.label}`.toLowerCase();
+      const loc = page.locator(`[data-br-idx="${f.idx}"]`).first();
+      try {
+        if (f.type === "password") {
+          await loc.fill(vault.password, { timeout: 3000 });
+          filled++;
+        } else if (f.type === "email" || /e-?mail/i.test(meta)) {
+          await loc.fill(vault.email, { timeout: 3000 });
+          filled++;
+        } else if (f.type === "checkbox" && /agree|terms|privacy|accept|policy/i.test(meta)) {
+          await loc.check({ timeout: 2000 }).catch(() => loc.click({ timeout: 2000 }));
+          filled++;
+        } else if (f.type === "text" && /user|handle|nick|login/i.test(meta)) {
+          await loc.fill(mode === "login" ? vault.email : cleanUser, { timeout: 3000 });
+          filled++;
+        } else if (f.type === "text" && /name|full/i.test(meta)) {
+          await loc.fill(materials.title || cleanUser, { timeout: 3000 });
+          filled++;
+        }
+      } catch {}
+    }
+
+    if (filled > 0) {
+      logs.push(`Auto-filled ${mode} credentials (${vault.email}) across ${filled} fields`);
+    }
+
+    insp = await inspectCurrentPage(page, targetRoot);
+    if (insp.hasCaptcha) {
+      return "captcha";
+    }
+
+    // Click auth submit button
+    const authBtn =
+      insp.submitButtons.find((b) =>
+        mode === "signup"
+          ? /sign up|register|create|join|continue|submit/i.test(b.text)
+          : /log in|login|sign in|continue|submit/i.test(b.text)
+      ) || insp.submitButtons[0];
+
+    if (!authBtn) return "no_form";
+
+    const beforeText = insp.visibleText;
+    logs.push(`Submitting ${mode} form ("${authBtn.text}") using authorized Vault account`);
+    await page.locator(`[data-br-btn="${authBtn.idx}"]`).first().click({ timeout: 5000 }).catch(() => {});
+    await page.waitForTimeout(2600);
+
+    const after = await waitOutTransientChallenge(page, targetRoot, logs);
+    const diff = computeNewText(beforeText, after.visibleText);
+    if (/already exists|already registered|already taken|email is in use|account already/i.test(diff)) {
+      logs.push(`Account already exists on ${targetRoot} — switching to Login`);
+      return "already_exists";
+    }
+    if (after.hasCaptcha || /verify your email|verification code|check your inbox|confirm your email/i.test(diff)) {
+      return "captcha";
+    }
+    const stillOnAuth = /\/(login|signin|sign-in|register|signup|sign-up)\b/i.test(after.url) && after.fields.some((f) => f.type === "password");
+    return stillOnAuth ? "captcha" : "ok";
+  };
+
+  if (hasPasswordNow) {
+    const mode: "signup" | "login" = /signup|sign-up|register/i.test(insp.url) ? "signup" : "login";
+    const r = await fillAndSubmitAuthForm(mode);
+    if (r === "ok") return { attempted: true, authenticated: true };
+    if (r === "already_exists" && loginLink) {
+      await page.goto(loginLink.href, { waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
+      await page.waitForTimeout(1000);
+      const r2 = await fillAndSubmitAuthForm("login");
+      return {
+        attempted: true,
+        authenticated: r2 === "ok",
+        pausedReason:
+          r2 === "ok"
+            ? undefined
+            : `Pre-filled login with ${vault.email} — complete verification below then click Resume`,
+      };
+    }
+    return {
+      attempted: true,
+      authenticated: false,
+      pausedReason: `Pre-filled ${mode} with authorized Vault account (${vault.email}) — complete CAPTCHA / email check below then click Resume`,
+    };
+  }
+
+  // Navigate to Sign Up first (or Login if no Sign Up link)
+  const targetLink = signupLink || loginLink;
+  if (!targetLink) return { attempted: false, authenticated: false };
+
+  logs.push(`Account required — navigating to ${targetLink.kind} page (${targetLink.href}) with Vault account ${vault.email}`);
+  await page.goto(targetLink.href, { waitUntil: "domcontentloaded", timeout: 16000 }).catch(() => {});
+  await page.waitForTimeout(1100);
+  const res1 = await fillAndSubmitAuthForm(targetLink.kind);
+  if (res1 === "ok") return { attempted: true, authenticated: true };
+
+  if (res1 === "already_exists" && loginLink && loginLink.href !== targetLink.href) {
+    await page.goto(loginLink.href, { waitUntil: "domcontentloaded", timeout: 16000 }).catch(() => {});
+    await page.waitForTimeout(1000);
+    const res2 = await fillAndSubmitAuthForm("login");
+    return {
+      attempted: true,
+      authenticated: res2 === "ok",
+      pausedReason:
+        res2 === "ok"
+          ? undefined
+          : `Pre-filled login with ${vault.email} — complete verification below then click Resume`,
+    };
+  }
+
+  return {
+    attempted: true,
+    authenticated: false,
+    pausedReason:
+      res1 === "no_form"
+        ? `Opened ${targetLink.href} — complete account login/signup below (Vault: ${vault.email}) then click Resume`
+        : `Pre-filled ${targetLink.kind} with Vault account (${vault.email}) — complete CAPTCHA or email confirmation below then click Resume`,
+  };
 }
 
 async function downloadTempImage(url: string, prefix: string): Promise<string | null> {
@@ -1118,7 +1345,7 @@ app.post("/api/browser/run-submit", async (c) => {
       });
     }
 
-    let insp = await inspectCurrentPage(page, targetRoot);
+    let insp = await waitOutTransientChallenge(page, targetRoot, logs);
 
     // If not already on a form page (and not blocked by CAPTCHA/login), locate SAME-DOMAIN submit page!
     if (insp.formFieldCount < 2 && !insp.hasCaptcha && !insp.requiresLogin) {
@@ -1126,9 +1353,9 @@ app.post("/api/browser/run-submit", async (c) => {
         const best = insp.sameDomainSubmitLinks[0];
         logs.push(`Found same-domain submit link "${best.text || best.href}" → ${best.href}`);
         const subResp = await page.goto(best.href, { waitUntil: "domcontentloaded", timeout: 18000 }).catch(() => null);
-        await page.waitForTimeout(1300);
+        await page.waitForTimeout(1100);
         if (subResp && !page.url().startsWith("chrome-error://")) {
-          insp = await inspectCurrentPage(page, targetRoot);
+          insp = await waitOutTransientChallenge(page, targetRoot, logs);
         } else {
           await page.goto(nav.finalUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
         }
@@ -1139,20 +1366,64 @@ app.post("/api/browser/run-submit", async (c) => {
           const cand = `${origin}/submit`;
           const res = await page.goto(cand, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => null);
           if (res && res.status() < 400 && !page.url().startsWith("chrome-error://")) {
-            await page.waitForTimeout(1200);
-            const subInsp = await inspectCurrentPage(page, targetRoot);
+            await page.waitForTimeout(1000);
+            const subInsp = await waitOutTransientChallenge(page, targetRoot, logs);
             if (subInsp.formFieldCount >= 1 || subInsp.hasCaptcha || subInsp.requiresLogin) {
               logs.push(`Located form at ${cand}`);
               insp = subInsp;
             } else {
               await page.goto(nav.finalUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
-              await page.waitForTimeout(700);
+              await page.waitForTimeout(600);
             }
           } else {
             await page.goto(nav.finalUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
-            await page.waitForTimeout(700);
+            await page.waitForTimeout(600);
           }
         } catch {}
+      }
+    }
+
+    // If site requires login/signup (e.g. alternative.me "Step 1: Create an Account") AND user authorized a Vault account, auto-register/login!
+    if ((insp.requiresLogin || (insp.formFieldCount < 1 && insp.sameDomainAuthLinks.length > 0)) && body.vaultAccount) {
+      const authOutcome = await tryAutoAuthWithVault(page, targetRoot, body.vaultAccount, body.materials, logs);
+      if (authOutcome.authenticated) {
+        logs.push("Vault signup/login succeeded — returning to locate submit form");
+        await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 16000 }).catch(() => {});
+        await page.waitForTimeout(1000);
+        insp = await waitOutTransientChallenge(page, targetRoot, logs);
+        if (insp.formFieldCount < 1 && insp.sameDomainSubmitLinks.length > 0) {
+          await page.goto(insp.sameDomainSubmitLinks[0].href, { waitUntil: "domcontentloaded", timeout: 16000 }).catch(() => {});
+          await page.waitForTimeout(1000);
+        }
+      } else if (authOutcome.pausedReason) {
+        const frameBase64 = await captureJpegFrame(page);
+        const tabId = makeTabId();
+        liveTabs.set(tabId, {
+          tabId,
+          siteId: body.siteId,
+          siteDomain: body.siteDomain,
+          targetDomain: body.targetDomain,
+          page,
+          materials: body.materials,
+          aiConfig: body.aiConfig,
+          vaultAccount: body.vaultAccount,
+          filledFields: {},
+          logs,
+          createdAt: Date.now(),
+          lastActivityAt: Date.now(),
+        });
+        return c.json({
+          ok: true,
+          status: "needs_human",
+          tabId,
+          reason: authOutcome.pausedReason,
+          finalUrl: page.url(),
+          filledFields: {},
+          frameBase64,
+          viewportWidth: VIEWPORT_W,
+          viewportHeight: VIEWPORT_H,
+          logs,
+        });
       }
     }
 
@@ -1189,6 +1460,7 @@ app.post("/api/browser/run-submit", async (c) => {
       page,
       materials: body.materials,
       aiConfig: body.aiConfig,
+      vaultAccount: body.vaultAccount,
       filledFields: result.filledFields,
       logs,
       createdAt: Date.now(),
@@ -1227,13 +1499,25 @@ app.get("/api/browser/tabs/:tabId/frame", async (c) => {
   if (!tab) return c.json({ error: "Live browser session expired or closed" }, 404);
   tab.lastActivityAt = Date.now();
   try {
-    const frameBase64 = await captureJpegFrame(tab.page);
-    const title = await tab.page.title().catch(() => "");
+    const [frameBase64, title, quickStatus] = await Promise.all([
+      captureJpegFrame(tab.page, 52),
+      tab.page.title().catch(() => ""),
+      tab.page
+        .evaluate(() => {
+          const txt = (document.body?.innerText || "").slice(0, 4000);
+          const hasChallenge =
+            Boolean(document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')) ||
+            /just a moment\.\.\.|verify you are human|performing security verification/i.test(txt);
+          return { hasChallenge };
+        })
+        .catch(() => ({ hasChallenge: false })),
+    ]);
     return c.json({
       ok: true,
       tabId: tab.tabId,
       url: tab.page.url(),
       title,
+      hasChallenge: quickStatus.hasChallenge,
       viewportWidth: VIEWPORT_W,
       viewportHeight: VIEWPORT_H,
       frameBase64,
@@ -1256,31 +1540,31 @@ app.post("/api/browser/tabs/:tabId/interact", async (c) => {
   try {
     if (body.type === "click" && body.x != null && body.y != null) {
       await tab.page.mouse.click(body.x, body.y);
-      await tab.page.waitForTimeout(450);
+      await tab.page.waitForTimeout(160);
     } else if (body.type === "dblclick" && body.x != null && body.y != null) {
       await tab.page.mouse.dblclick(body.x, body.y);
-      await tab.page.waitForTimeout(400);
+      await tab.page.waitForTimeout(160);
     } else if (body.type === "wheel") {
       await tab.page.mouse.wheel(0, body.deltaY ?? 360);
-      await tab.page.waitForTimeout(250);
+      await tab.page.waitForTimeout(70);
     } else if (body.type === "type" && body.text) {
-      await tab.page.keyboard.type(body.text, { delay: 18 });
-      await tab.page.waitForTimeout(200);
+      await tab.page.keyboard.type(body.text, { delay: 10 });
+      await tab.page.waitForTimeout(80);
     } else if (body.type === "key" && body.key) {
       await tab.page.keyboard.press(body.key);
-      await tab.page.waitForTimeout(350);
+      await tab.page.waitForTimeout(130);
     } else if (body.type === "goto" && body.url && isSafePublicUrl(body.url)) {
-      await tab.page.goto(body.url, { waitUntil: "domcontentloaded", timeout: 18000 }).catch(() => {});
-      await tab.page.waitForTimeout(800);
+      await tab.page.goto(body.url, { waitUntil: "domcontentloaded", timeout: 16000 }).catch(() => {});
+      await tab.page.waitForTimeout(450);
     } else if (body.type === "back") {
       await tab.page.goBack({ timeout: 8000 }).catch(() => {});
-      await tab.page.waitForTimeout(500);
+      await tab.page.waitForTimeout(250);
     } else if (body.type === "reload") {
-      await tab.page.reload({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
-      await tab.page.waitForTimeout(700);
+      await tab.page.reload({ waitUntil: "domcontentloaded", timeout: 14000 }).catch(() => {});
+      await tab.page.waitForTimeout(450);
     }
 
-    const frameBase64 = await captureJpegFrame(tab.page);
+    const frameBase64 = await captureJpegFrame(tab.page, 52);
     const title = await tab.page.title().catch(() => "");
     return c.json({
       ok: true,
@@ -1301,10 +1585,29 @@ app.post("/api/browser/tabs/:tabId/autofill", async (c) => {
   const tab = liveTabs.get(c.req.param("tabId"));
   if (!tab) return c.json({ error: "Live browser session expired or closed" }, 404);
   tab.lastActivityAt = Date.now();
-  const insp = await inspectCurrentPage(tab.page, getRootDomain(tab.targetDomain));
-  const newlyFilled = await fillFormSemantically(tab.page, insp, tab.materials, tab.aiConfig, tab.logs);
+  const root = getRootDomain(tab.targetDomain);
+  const insp = await inspectCurrentPage(tab.page, root);
+  let newlyFilled: Record<string, string> = {};
+  if (insp.fields.some((f) => f.type === "password") && tab.vaultAccount?.email && tab.vaultAccount?.password) {
+    // Auto-fill login/signup credentials on auth pages!
+    for (const f of insp.fields) {
+      const meta = `${f.name} ${f.id} ${f.placeholder} ${f.label}`.toLowerCase();
+      const loc = tab.page.locator(`[data-br-idx="${f.idx}"]`).first();
+      try {
+        if (f.type === "password") {
+          await loc.fill(tab.vaultAccount.password, { timeout: 2500 });
+          newlyFilled[f.label || f.name || "password"] = "••••••";
+        } else if (f.type === "email" || /e-?mail/i.test(meta)) {
+          await loc.fill(tab.vaultAccount.email, { timeout: 2500 });
+          newlyFilled[f.label || f.name || "email"] = tab.vaultAccount.email;
+        }
+      } catch {}
+    }
+  } else {
+    newlyFilled = await fillFormSemantically(tab.page, insp, tab.materials, tab.aiConfig, tab.logs);
+  }
   tab.filledFields = { ...tab.filledFields, ...newlyFilled };
-  const frameBase64 = await captureJpegFrame(tab.page);
+  const frameBase64 = await captureJpegFrame(tab.page, 52);
   return c.json({
     ok: true,
     filledCount: Object.keys(newlyFilled).length,
@@ -1321,10 +1624,24 @@ app.post("/api/browser/tabs/:tabId/resume", async (c) => {
   if (!tab) return c.json({ error: "Live browser session expired or closed" }, 404);
   tab.lastActivityAt = Date.now();
   tab.logs.push("User resumed autonomous submission in-place");
+  const root = getRootDomain(tab.targetDomain);
+
+  // If user just solved CAPTCHA on an auth page and Vault account exists, finish auth first!
+  const preInsp = await waitOutTransientChallenge(tab.page, root, tab.logs);
+  if ((preInsp.requiresLogin || preInsp.fields.some((f) => f.type === "password")) && tab.vaultAccount) {
+    const authRes = await tryAutoAuthWithVault(tab.page, root, tab.vaultAccount, tab.materials, tab.logs);
+    if (authRes.authenticated) {
+      const afterAuth = await inspectCurrentPage(tab.page, root);
+      if (afterAuth.formFieldCount < 1 && afterAuth.sameDomainSubmitLinks.length > 0) {
+        await tab.page.goto(afterAuth.sameDomainSubmitLinks[0].href, { waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
+        await tab.page.waitForTimeout(900);
+      }
+    }
+  }
 
   const result = await tryAutonomousSubmitOnCurrentPage(
     tab.page,
-    getRootDomain(tab.targetDomain),
+    root,
     tab.materials,
     tab.aiConfig,
     tab.logs,
