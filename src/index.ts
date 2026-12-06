@@ -164,6 +164,7 @@ async function getOrCreateSiteContext(siteId: string): Promise<BrowserContext> {
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
         "--disable-blink-features=AutomationControlled",
+        "--disable-http2",
       ],
     })
     .then(async (ctx) => {
@@ -900,6 +901,196 @@ app.post("/api/browser/screenshot", async (c) => {
   }
 });
 
+async function navigateWithFallback(
+  page: Page,
+  startUrl: string,
+  targetDomain: string,
+  logs: string[]
+): Promise<{ ok: boolean; httpStatus: number; finalUrl: string; errorMsg?: string }> {
+  const candidates: string[] = [startUrl];
+  const cleanDom = targetDomain.toLowerCase().replace(/^www\./, "");
+  const altWww = `https://www.${cleanDom}/`;
+  const altApex = `https://${cleanDom}/`;
+  if (!candidates.includes(altWww)) candidates.push(altWww);
+  if (!candidates.includes(altApex)) candidates.push(altApex);
+
+  let lastErr = "Navigation failed";
+  let lastStatus = 0;
+
+  for (const url of candidates) {
+    logs.push(`Navigating to ${url}`);
+    try {
+      const resp = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 20000 });
+      await page.waitForTimeout(1400);
+      const curUrl = page.url();
+      const status = resp?.status() ?? 0;
+      lastStatus = status;
+      if (!curUrl || curUrl.startsWith("chrome-error://") || curUrl === "about:blank") {
+        lastErr = `Chromium error page (${curUrl || "blank"})`;
+        logs.push(`Loaded error page on ${url}, trying fallback…`);
+        continue;
+      }
+      logs.push(`Loaded ${curUrl} (HTTP ${status || "OK"})`);
+      return { ok: true, httpStatus: status, finalUrl: curUrl };
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message.split("\n")[0] : String(err);
+      logs.push(`Navigation error on ${url}: ${lastErr}`);
+    }
+  }
+  return { ok: false, httpStatus: lastStatus, finalUrl: page.url(), errorMsg: lastErr };
+}
+
+/** Real Chromium rendered site audit endpoint (for Competitors & deep site inspection) */
+app.post("/api/browser/audit-site", async (c) => {
+  const body = z
+    .object({
+      domain: z.string().min(3),
+    })
+    .parse(await c.req.json());
+
+  const cleanDom = body.domain
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/^www\./, "")
+    .split("/")[0];
+
+  const startUrl = `https://${cleanDom}/`;
+  if (!isSafePublicUrl(startUrl)) return c.json({ error: "Invalid domain" }, 400);
+
+  const ctx = await getOrCreateSiteContext("_audits");
+  const page = await ctx.newPage();
+  const logs: string[] = [];
+
+  try {
+    const nav = await navigateWithFallback(page, startUrl, cleanDom, logs);
+    if (!nav.ok) {
+      return c.json({
+        ok: false,
+        domain: cleanDom,
+        httpStatus: nav.httpStatus,
+        error: nav.errorMsg || "Could not load site in Chromium",
+        logs,
+      });
+    }
+
+    await page.waitForTimeout(900);
+    const extracted = await page.evaluate((rootDom: string) => {
+      const title = (document.title || "").trim();
+      const metaDesc =
+        document.querySelector('meta[name="description"]')?.getAttribute("content")?.trim() ||
+        document.querySelector('meta[property="og:description"]')?.getAttribute("content")?.trim() ||
+        "";
+      const h1s = Array.from(document.querySelectorAll("h1, h2"))
+        .map((el) => (el.textContent || "").replace(/\s+/g, " ").trim())
+        .filter((t) => t.length >= 4 && t.length <= 140)
+        .slice(0, 8);
+
+      const seenInternal = new Map<string, string>();
+      const socialLinks: Array<{ platform: string; url: string }> = [];
+      const seenSocial = new Set<string>();
+      const platforms: Array<[string, RegExp]> = [
+        ["Product Hunt", /producthunt\.com/i],
+        ["G2", /(?:^|\.)g2\.com/i],
+        ["Capterra", /capterra\.com/i],
+        ["Trustpilot", /trustpilot\.com/i],
+        ["GitHub", /github\.com/i],
+        ["X / Twitter", /(?:twitter\.com|x\.com)/i],
+        ["LinkedIn", /linkedin\.com/i],
+        ["YouTube", /youtube\.com/i],
+        ["Reddit", /reddit\.com/i],
+        ["Indie Hackers", /indiehackers\.com/i],
+        ["Crunchbase", /crunchbase\.com/i],
+        ["AlternativeTo", /alternativeto\.net/i],
+        ["SaaSHub", /saashub\.com/i],
+      ];
+
+      for (const a of Array.from(document.querySelectorAll("a[href]"))) {
+        const rawHref = (a as HTMLAnchorElement).href || "";
+        if (!rawHref.startsWith("http")) continue;
+        try {
+          const u = new URL(rawHref);
+          const host = u.hostname.toLowerCase().replace(/^www\./, "");
+          if (host === rootDom || host.endsWith(`.${rootDom}`)) {
+            const path = u.pathname.replace(/\/+$/, "") || "/";
+            if (path !== "/" && !seenInternal.has(path) && !/\.(png|jpg|jpeg|svg|ico|pdf|css|js)$/i.test(path)) {
+              const label = ((a.textContent || "").replace(/\s+/g, " ").trim() || path).slice(0, 60);
+              seenInternal.set(path, label);
+            }
+          } else {
+            for (const [plat, re] of platforms) {
+              if (re.test(host) && !seenSocial.has(rawHref)) {
+                seenSocial.add(rawHref);
+                socialLinks.push({ platform: plat, url: rawHref });
+                break;
+              }
+            }
+          }
+        } catch {}
+      }
+
+      const bodyText = (document.body?.innerText || "").replace(/\s+/g, " ").trim();
+      const wordCount = bodyText ? bodyText.split(/\s+/).length : 0;
+      const html = document.documentElement.outerHTML.slice(0, 50000).toLowerCase();
+      const techSignals: string[] = [];
+      if (html.includes("__next") || html.includes("/_next/")) techSignals.push("Next.js");
+      if (html.includes("wp-content")) techSignals.push("WordPress");
+      if (html.includes("webflow")) techSignals.push("Webflow");
+      if (html.includes("shopify")) techSignals.push("Shopify");
+      if (html.includes("framer")) techSignals.push("Framer");
+      if (html.includes("stripe.com")) techSignals.push("Stripe");
+
+      return {
+        title,
+        metaDescription: metaDesc,
+        h1s,
+        wordCount,
+        internalLinkCount: seenInternal.size,
+        topPages: Array.from(seenInternal.entries())
+          .slice(0, 8)
+          .map(([path, label]) => ({ path, label })),
+        socialAndDirectoryLinks: socialLinks.slice(0, 12),
+        techSignals,
+      };
+    }, cleanDom);
+
+    // Count real sitemap URLs (fast direct fetch from Railway)
+    let sitemapUrlCount = 0;
+    try {
+      const origin = new URL(nav.finalUrl).origin;
+      const smRes = await fetch(`${origin}/sitemap.xml`, {
+        headers: { "User-Agent": BROWSER_UA },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (smRes.ok) {
+        const xml = await smRes.text();
+        const locs = xml.match(/<loc>/gi);
+        sitemapUrlCount = locs ? locs.length : 0;
+      }
+    } catch {}
+
+    return c.json({
+      ok: true,
+      domain: cleanDom,
+      finalUrl: nav.finalUrl,
+      httpStatus: nav.httpStatus,
+      sitemapUrlCount,
+      ...extracted,
+    });
+  } catch (err) {
+    return c.json(
+      {
+        ok: false,
+        domain: cleanDom,
+        error: err instanceof Error ? err.message : "Audit failed",
+      },
+      500
+    );
+  } finally {
+    await page.close().catch(() => {});
+  }
+});
+
 /** Autonomous Playwright Chromium Submission with live-tab handoff on CAPTCHA / Login / Paywall */
 app.post("/api/browser/run-submit", async (c) => {
   const body = RunSubmitSchema.parse(await c.req.json());
@@ -914,9 +1105,18 @@ app.post("/api/browser/run-submit", async (c) => {
   const logs: string[] = [`Launched persistent Chromium context for ${body.siteDomain}`];
 
   try {
-    logs.push(`Navigating to ${startUrl}`);
-    await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 22000 }).catch(() => {});
-    await page.waitForTimeout(1400);
+    const nav = await navigateWithFallback(page, startUrl, body.targetDomain, logs);
+    if (!nav.ok) {
+      await page.close().catch(() => {});
+      return c.json({
+        ok: true,
+        status: "error",
+        reason: `Could not open ${body.targetDomain} in cloud Chromium (${nav.errorMsg || "connection reset / WAF block"}). Open externally or skip this domain.`,
+        finalUrl: startUrl,
+        filledFields: {},
+        logs,
+      });
+    }
 
     let insp = await inspectCurrentPage(page, targetRoot);
 
@@ -925,28 +1125,32 @@ app.post("/api/browser/run-submit", async (c) => {
       if (insp.sameDomainSubmitLinks.length > 0) {
         const best = insp.sameDomainSubmitLinks[0];
         logs.push(`Found same-domain submit link "${best.text || best.href}" → ${best.href}`);
-        await page.goto(best.href, { waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
-        await page.waitForTimeout(1400);
-        insp = await inspectCurrentPage(page, targetRoot);
+        const subResp = await page.goto(best.href, { waitUntil: "domcontentloaded", timeout: 18000 }).catch(() => null);
+        await page.waitForTimeout(1300);
+        if (subResp && !page.url().startsWith("chrome-error://")) {
+          insp = await inspectCurrentPage(page, targetRoot);
+        } else {
+          await page.goto(nav.finalUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
+        }
       } else {
         // Try standard /submit on same origin
         try {
           const origin = new URL(page.url()).origin;
           const cand = `${origin}/submit`;
           const res = await page.goto(cand, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => null);
-          if (res && res.status() < 400) {
+          if (res && res.status() < 400 && !page.url().startsWith("chrome-error://")) {
             await page.waitForTimeout(1200);
             const subInsp = await inspectCurrentPage(page, targetRoot);
             if (subInsp.formFieldCount >= 1 || subInsp.hasCaptcha || subInsp.requiresLogin) {
               logs.push(`Located form at ${cand}`);
               insp = subInsp;
             } else {
-              await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
-              await page.waitForTimeout(800);
+              await page.goto(nav.finalUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
+              await page.waitForTimeout(700);
             }
           } else {
-            await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
-            await page.waitForTimeout(800);
+            await page.goto(nav.finalUrl, { waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => {});
+            await page.waitForTimeout(700);
           }
         } catch {}
       }
