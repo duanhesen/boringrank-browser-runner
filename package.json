@@ -1,21 +1,25 @@
 {
   "name": "boringrank-browser-runner",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.14.1",
     "hono": "^4.12.7",
     "playwright": "1.52.0",
+    "ws": "^8.18.3",
     "zod": "^3.25.67"
   },
   "devDependencies": {
     "@types/node": "^22.15.3",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.19.3",
     "typescript": "^5.9.3"
   }
 }
