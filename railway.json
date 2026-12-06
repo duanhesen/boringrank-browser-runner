@@ -1,0 +1,20 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": {
+    "builder": "DOCKERFILE",
+    "dockerfilePath": "Dockerfile"
+  },
+  "deploy": {
+    "healthcheckPath": "/health",
+    "healthcheckTimeout": 60,
+    "restartPolicyType": "ON_FAILURE",
+    "restartPolicyMaxRetries": 5,
+    "numReplicas": 1
+  },
+  "volumes": [
+    {
+      "mountPath": "/data",
+      "description": "Persistent Chromium profile volume (/data/profiles) for cookies, sessions, and per-site browser state. Attach a Railway Volume mounted at /data and set BROWSER_RUNNER_SECRET + GEMINI_API_KEY in Railway service variables."
+    }
+  ]
+}

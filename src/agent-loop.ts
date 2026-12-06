@@ -335,7 +335,7 @@ export class OpenBotRunController {
     const targetRoot = getRootDomain(run.request.targetDomain);
     const obs = await observePage(tab.page, { captureSomScreenshot: false, targetRootDomain: targetRoot });
     const cred = this.resolveEffectiveCredential(run);
-    const action = this.planWithDeterministicFallback(obs, run.request.materials, cred, 0, new Set(), new Set(), false, true);
+    const action = this.planWithDeterministicFallback(obs, run.request.materials, cred, 0, new Set(), new Set(), new Set(), false, true);
     let filledCount = 0;
 
     if (action.type === "batch_fill") {
@@ -536,13 +536,18 @@ export class OpenBotRunController {
       const recentHistory: string[] = [];
       let lastDomHash = "";
       let stagnantSteps = 0;
+      let lastActionKey = "";
+      let lastStepMutated = false;
       let submittedOnce = false;
       let beforeSubmitUrl = page.url();
       let beforeSubmitText = "";
       let beforeSubmitShot: string | null = null;
+      let beforeSubmitButtonLabel = "";
+      let wizardAdvances = 0;
       let uploadedFilesCount = 0;
       const uploadedNodeSignatures = new Set<string>();
       const selectedComboSignatures = new Set<string>();
+      const filledNodeSignatures = new Set<string>();
       let cookieDismissed = false;
       let navigatedToSubmitLink = false;
       let authAttemptedCount = 0;
@@ -594,8 +599,20 @@ export class OpenBotRunController {
         }
         if (submittedOnce) {
           const remainingReqEmpty = obs.nodes.filter(
-            (n) => n.required && !n.disabled && ["textbox", "combobox"].includes(n.role) && !n.value.trim()
+            (n) => n.required && !n.disabled && !n.inHeader && ["textbox", "combobox"].includes(n.role) && !n.value.trim()
           ).length;
+          const remainingEmptyAll = obs.nodes.filter(
+            (n) => !n.disabled && !n.inHeader && ["textbox", "combobox", "file"].includes(n.role) && !n.value.trim()
+          ).length;
+          const hasVisibleSubmitBtn = obs.nodes.some(
+            (n) =>
+              !n.disabled &&
+              !n.inHeader &&
+              (n.role === "button" || n.type === "submit") &&
+              !/search|cancel|back|previous|cookie|decline|subscribe|newsletter|sponsor|advertise|auto[- ]?fill|import|upload|choose file|browse|add tag|add link|add image|add photo|add screenshot|add more/i.test(n.name) &&
+              (n.type === "submit" ||
+                /\b(submit|publish|launch|finish|complete|continue|next|send|post|create|save|add tool|add product|add site|add startup)\b/i.test(n.name))
+          );
 
           const verdict = await judgeSubmissionReceipt({
             targetDomain: run.request.targetDomain,
@@ -607,6 +624,9 @@ export class OpenBotRunController {
             visibleErrors: obs.visibleErrors,
             invalidFormFieldCount: obs.invalidFormFieldCount,
             remainingRequiredEmptyCount: remainingReqEmpty,
+            remainingEmptyFormFieldCount: remainingEmptyAll,
+            hasVisibleSubmitButton: hasVisibleSubmitBtn,
+            beforeSubmitButtonLabel,
             networkRequests: stepNetworkRequests,
             beforeScreenshotBase64: beforeSubmitShot,
             afterScreenshotBase64: obs.cleanJpegBase64,
@@ -639,12 +659,16 @@ export class OpenBotRunController {
             await this.finishRun(run, page, "paid_required", verdict.verdict, verdict.receiptText);
             return;
           }
-          if (verdict.verdict === "wizard_next_step") {
+          if (verdict.verdict === "wizard_next_step" && wizardAdvances < 5) {
+            wizardAdvances++;
             submittedOnce = false;
             lastDomHash = "";
             stagnantSteps = 0;
+            lastActionKey = "";
+            lastStepMutated = false;
             uploadedNodeSignatures.clear();
             selectedComboSignatures.clear();
+            filledNodeSignatures.clear();
             recentHistory.push(`Step ${iter}: Wizard moved to next step (${verdict.receiptText.slice(0, 80)})`);
             // Continue immediately into filling next step!
           } else if (verdict.verdict === "validation_error") {
@@ -743,13 +767,16 @@ export class OpenBotRunController {
           }
         }
 
-        // 3. Stagnation detection (2 steps with identical DOM hash -> pause for human)
+        // 3. Stagnation detection (2 steps with identical DOM hash AND no distinct forward form mutation -> pause for human)
         if (obs.domHash === lastDomHash) {
-          stagnantSteps++;
+          if (!lastStepMutated) {
+            stagnantSteps++;
+          }
         } else {
           stagnantSteps = 0;
           lastDomHash = obs.domHash;
         }
+        lastStepMutated = false;
 
         if (stagnantSteps >= 2) {
           const decision = await this.pauseAndAwaitHuman(run, page, {
@@ -766,6 +793,8 @@ export class OpenBotRunController {
           }
           lastDomHash = "";
           stagnantSteps = 0;
+          lastActionKey = "";
+          filledNodeSignatures.clear();
           continue;
         }
 
@@ -776,6 +805,8 @@ export class OpenBotRunController {
         const visibleFormFields = obs.nodes.filter(
           (n) => !n.disabled && ["textbox", "combobox", "file"].includes(n.role)
         );
+        const curUrlKey = this.normalizeUrlKey(obs.url);
+        const nextSubmitLink = obs.sameDomainSubmitLinks.find((l) => this.normalizeUrlKey(l.href) !== curUrlKey);
 
         if (!cookieDismissed && obs.cookieBannerNodeId !== null) {
           cookieDismissed = true;
@@ -789,14 +820,13 @@ export class OpenBotRunController {
           !navigatedToSubmitLink &&
           visibleFormFields.length < 1 &&
           !obs.loginGate.detected &&
-          obs.sameDomainSubmitLinks.length > 0
+          nextSubmitLink
         ) {
           navigatedToSubmitLink = true;
-          const best = obs.sameDomainSubmitLinks[0];
           action = {
             type: "navigate",
-            intent: `Navigate to same-domain submit page "${best.text || best.href}"`,
-            url: best.href,
+            intent: `Navigate to same-domain submit page "${nextSubmitLink.text || nextSubmitLink.href}"`,
+            url: nextSubmitLink.href,
           };
           planSource = "submit_link_discovery";
         } else {
@@ -825,6 +855,7 @@ export class OpenBotRunController {
               uploadedFilesCount,
               uploadedNodeSignatures,
               selectedComboSignatures,
+              filledNodeSignatures,
               obs.loginGate.detected,
               false
             );
@@ -874,22 +905,32 @@ export class OpenBotRunController {
         }
 
         // 6. Execute concrete browser action
+        const actionKey = this.buildActionKey(action, obs.nodes);
         if (action.type === "upload_file") {
           uploadedFilesCount++;
           const uNode = obs.nodes.find((n) => n.id === action.id);
-          const fileSig = uNode?.name
-            ? `${uNode.frameIndex}:${uNode.name.toLowerCase()}:${action.slot}`
-            : `${uNode?.frameIndex ?? 0}:unnamed:${action.slot}`;
-          uploadedNodeSignatures.add(fileSig);
+          // Key by stable frame + slot (NOT mutable Dropzone label text that changes to "Uploaded ✓" after upload!)
+          uploadedNodeSignatures.add(`${uNode?.frameIndex ?? 0}:slot:${action.slot}`);
         }
         if (action.type === "select_combobox") {
           const cNode = obs.nodes.find((n) => n.id === action.id);
           selectedComboSignatures.add(`${cNode?.frameIndex ?? 0}:${cNode?.name || cNode?.placeholder || action.id}`);
         }
+        if (action.type === "batch_fill") {
+          for (const f of action.fields) {
+            const fNode = obs.nodes.find((n) => n.id === f.id);
+            if (fNode) filledNodeSignatures.add(this.stableFieldSignature(fNode));
+          }
+        }
+        if (action.type === "type_tags" || action.type === "check_box") {
+          const tNode = obs.nodes.find((n) => n.id === action.id);
+          if (tNode) filledNodeSignatures.add(this.stableFieldSignature(tNode));
+        }
         if (action.type === "click" && action.isSubmit) {
           beforeSubmitUrl = obs.url;
           beforeSubmitText = obs.bodyText;
           beforeSubmitShot = obs.cleanJpegBase64;
+          beforeSubmitButtonLabel = obs.nodes.find((n) => n.id === action.id)?.name || action.intent || "";
           stepNetworkRequests = [];
           if (obs.loginGate.detected) authAttemptedCount++;
         }
@@ -897,6 +938,26 @@ export class OpenBotRunController {
         const execResult = await this.executeAction(run, page, action, obs.nodes, effectiveCred);
         recentHistory.push(`Step ${iter} [${planSource}]: ${action.type} -> ${execResult.detail}`);
         if (recentHistory.length > 10) recentHistory.shift();
+
+        const mutatingTypes = new Set([
+          "upload_file",
+          "batch_fill",
+          "fill_vault_secret",
+          "select_combobox",
+          "type_tags",
+          "check_box",
+          "dismiss_cookie_banner",
+          "navigate",
+        ]);
+        lastStepMutated = execResult.ok && mutatingTypes.has(action.type) && actionKey !== lastActionKey;
+        lastActionKey = actionKey;
+        if (action.type === "navigate" && execResult.ok) {
+          filledNodeSignatures.clear();
+          uploadedNodeSignatures.clear();
+          selectedComboSignatures.clear();
+          lastDomHash = "";
+          stagnantSteps = 0;
+        }
 
         this.pushStep(run, {
           intent: action.intent,
@@ -1075,7 +1136,14 @@ export class OpenBotRunController {
             if (node.tag === "select") {
               await loc.selectOption({ label: clipped }).catch(() => loc.selectOption(clipped));
             } else {
-              await loc.fill(clipped, { timeout: 4000 });
+              try {
+                await loc.fill(clipped, { timeout: 4000 });
+              } catch {
+                // Fallback for contenteditable / custom rich-text editors where Playwright .fill() rejects
+                await loc.click({ timeout: 3000 });
+                await page.keyboard.press("ControlOrMeta+A").catch(() => {});
+                await page.keyboard.insertText(clipped);
+              }
             }
             const key = node.name || f.semanticKey || `field_${f.id}`;
             run.filledFields[key] = clipped.slice(0, 80);
@@ -1307,6 +1375,54 @@ export class OpenBotRunController {
     }
   }
 
+  private normalizeUrlKey(rawUrl: string): string {
+    try {
+      const u = new URL(rawUrl);
+      return `${u.hostname.toLowerCase().replace(/^www\./, "")}${u.pathname.toLowerCase().replace(/\/+$/, "")}`;
+    } catch {
+      return rawUrl.trim().toLowerCase().replace(/\/+$/, "");
+    }
+  }
+
+  private stableFieldSignature(n: AxInteractiveNode): string {
+    const label = (n.name || "").toLowerCase().trim();
+    const ph = (n.placeholder || "").toLowerCase().trim();
+    const pos = !label && !ph ? `:y${Math.round(n.bbox.y / 20)}` : "";
+    return `${n.frameIndex}:${n.tag}:${n.type}:${label}:${ph}${pos}`;
+  }
+
+  private buildActionKey(action: OpenBotAction, nodes: AxInteractiveNode[]): string {
+    switch (action.type) {
+      case "upload_file": {
+        const n = nodes.find((x) => x.id === action.id);
+        return `upload:${n?.frameIndex ?? 0}:${action.slot}`;
+      }
+      case "batch_fill":
+        return `fill:${action.fields.map((f) => {
+          const n = nodes.find((x) => x.id === f.id);
+          return n ? this.stableFieldSignature(n) : String(f.id);
+        }).join("|")}`;
+      case "select_combobox": {
+        const n = nodes.find((x) => x.id === action.id);
+        return `combo:${n ? this.stableFieldSignature(n) : action.id}:${action.optionText}`;
+      }
+      case "type_tags": {
+        const n = nodes.find((x) => x.id === action.id);
+        return `tags:${n ? this.stableFieldSignature(n) : action.id}`;
+      }
+      case "check_box": {
+        const n = nodes.find((x) => x.id === action.id);
+        return `check:${n ? this.stableFieldSignature(n) : action.id}:${action.checked}`;
+      }
+      case "navigate":
+        return `nav:${this.normalizeUrlKey(action.url)}`;
+      case "click":
+        return `click:${action.id ?? `${action.normX},${action.normY}`}:${Boolean(action.isSubmit)}`;
+      default:
+        return `${action.type}:${action.intent.slice(0, 40)}`;
+    }
+  }
+
   /**
    * Upgraded deterministic AXTree + Materials planner used when no LLM key is configured
    * or if an LLM call times out transiently.
@@ -1318,6 +1434,7 @@ export class OpenBotRunController {
     uploadedFilesCount: number,
     uploadedNodeSignatures: Set<string>,
     selectedComboSignatures: Set<string>,
+    filledNodeSignatures: Set<string>,
     isAuthPage: boolean,
     fillOnly: boolean
   ): OpenBotAction {
@@ -1354,16 +1471,15 @@ export class OpenBotRunController {
       };
     }
 
-    // 1. File uploads (logo / screenshot — only visible inputs and never repeat the same slot)
+    // 1. File uploads (logo / screenshot — key stably by frame + slot so Dropzone label changes never trigger retries)
     const fileNode =
       uploadedFilesCount < 3
         ? inputNodes.find((n) => {
             if (n.role !== "file" || n.value) return false;
+            if (/uploaded|success|✓|✔|remove file|replace (image|file)/i.test(n.name)) return false;
             const sig = `${n.name} ${n.placeholder}`.toLowerCase();
             const slot = /logo|icon|avatar|brand|favicon/i.test(sig) ? "logo" : "screenshot";
-            const fileSig = n.name
-              ? `${n.frameIndex}:${n.name.toLowerCase()}:${slot}`
-              : `${n.frameIndex}:unnamed:${slot}`;
+            const fileSig = `${n.frameIndex}:slot:${slot}`;
             return !uploadedNodeSignatures.has(fileSig);
           })
         : undefined;
@@ -1378,7 +1494,7 @@ export class OpenBotRunController {
       };
     }
 
-    // 2. Batch-fill text/url/email/description fields
+    // 2. Batch-fill text/url/email/description fields (skip any field already attempted on this step!)
     const cleanTitle = materials.title.split(/\s+[—–|\-:]\s+/)[0]?.trim() || materials.title;
     const tagline = materials.slogan || materials.subtitle || cleanTitle;
     const shortDesc = materials.shortDesc || materials.subtitle || cleanTitle;
@@ -1388,6 +1504,7 @@ export class OpenBotRunController {
     const fields: Array<{ id: number; value: string; semanticKey?: string }> = [];
     for (const n of inputNodes) {
       if (n.role !== "textbox" || n.type === "password" || n.value.trim().length > 0) continue;
+      if (filledNodeSignatures.has(this.stableFieldSignature(n))) continue;
       const sig = `${n.name} ${n.placeholder}`.toLowerCase();
       if (
         /\b(phone|mobile|whatsapp|telephone|credit card|coupon|promo|discount|affiliate|twitter|x\.com|github|youtube|linkedin|facebook|instagram|demo\s*video|app\s*store|play\s*store|apps\.apple\.com|fill this form faster|autofill|import from)\b/.test(sig) ||
@@ -1401,7 +1518,7 @@ export class OpenBotRunController {
       } else if (n.type === "email" || /\b(e-?mail|contact mail)\b/.test(sig)) {
         if (email) fields.push({ id: n.id, value: email, semanticKey: "email" });
       } else if (
-        (n.type === "url" || /\b(url|website|homepage|site link|product link|domain|https?:\/\/)\b/.test(sig)) &&
+        (n.type === "url" || /\b(url|website|homepage|site link|product link|domain)\b|https?:\/\//.test(sig)) &&
         !/\b(twitter|x\.com|linkedin|github|youtube|facebook|instagram|video|demo)\b/.test(sig)
       ) {
         fields.push({ id: n.id, value: materials.url, semanticKey: "url" });
@@ -1410,8 +1527,23 @@ export class OpenBotRunController {
       } else if (/\b(short|summary|brief|excerpt|intro)\b/.test(sig)) {
         fields.push({ id: n.id, value: shortDesc.slice(0, n.maxLength || 260), semanticKey: "shortDesc" });
       } else if (n.tag === "textarea" || /\b(desc|description|about|detail|overview|body|features|what does)\b/.test(sig)) {
-        const text = n.maxLength && n.maxLength < 300 ? shortDesc : longDesc;
-        fields.push({ id: n.id, value: text.slice(0, n.maxLength || 1400), semanticKey: "longDesc" });
+        let text = n.maxLength && n.maxLength < 300 ? shortDesc : longDesc;
+        const minLenMatch = sig.match(/\(\s*(\d{2,4})\s*[-–to]+\s*\d{2,5}\s*char|min(?:imum)?\s*(\d{2,4})\s*char|at\s+least\s*(\d{2,4})\s*char/i);
+        const minChars = minLenMatch ? Number(minLenMatch[1] || minLenMatch[2] || minLenMatch[3]) : 0;
+        if (minChars > 0 && text.length < minChars && (!n.maxLength || n.maxLength >= minChars)) {
+          // Honestly compose fuller copy strictly from confirmed site materials (never invent claims)
+          const sections = [
+            text,
+            tagline && !text.includes(tagline) ? `${cleanTitle} — ${tagline}.` : "",
+            shortDesc && !text.includes(shortDesc) ? shortDesc : "",
+            materials.features?.length ? `Key highlights: ${materials.features.join("; ")}.` : "",
+            materials.primaryCategory ? `Category: ${materials.primaryCategory}.` : "",
+            materials.pricingModel ? `Pricing: ${materials.pricingModel}.` : "",
+            `Official website: ${materials.url}`,
+          ].filter(Boolean);
+          text = sections.join("\n\n");
+        }
+        fields.push({ id: n.id, value: text.slice(0, n.maxLength || 2800), semanticKey: "longDesc" });
       } else if (/\b(founder|your name|full name|author|submitter)\b/.test(sig)) {
         fields.push({ id: n.id, value: materials.founderName || cleanTitle, semanticKey: "founder" });
       } else if (/\b(categor|niche|industry)\b/.test(sig)) {
@@ -1435,9 +1567,13 @@ export class OpenBotRunController {
       return { type: "scroll", intent: "No empty fields left on screen", direction: "down", pixels: 0 };
     }
 
-    // 3. Tag chips
+    // 3. Tag chips (skip already-filled tag inputs since Enter clears input text into chips)
     const tagNode = inputNodes.find(
-      (n) => n.role === "textbox" && !n.value && /\b(tag|tags|keyword)\b/i.test(`${n.name} ${n.placeholder}`)
+      (n) =>
+        n.role === "textbox" &&
+        !n.value &&
+        !filledNodeSignatures.has(this.stableFieldSignature(n)) &&
+        /\b(tag|tags|keyword)\b/i.test(`${n.name} ${n.placeholder}`)
     );
     if (tagNode) {
       const tags = materials.tags?.length
@@ -1448,21 +1584,27 @@ export class OpenBotRunController {
       }
     }
 
-    // 4. Dropdowns / comboboxes (skip any combobox already interacted with, e.g. multi-selects that keep their placeholder!)
-    const comboNode = inputNodes.find(
-      (n) =>
-        n.role === "combobox" &&
-        !selectedComboSignatures.has(`${n.frameIndex}:${n.name || n.placeholder || n.id}`) &&
-        (!n.value || /^select|^choose|^pick|^--/i.test(n.value.trim())) &&
-        !/founded\s*year|year/i.test(`${n.name} ${n.placeholder}`)
-    );
+    // 4. Dropdowns / comboboxes (skip already interacted & optional metadata like Country/Year)
+    const comboNode = inputNodes.find((n) => {
+      if (n.role !== "combobox") return false;
+      if (selectedComboSignatures.has(`${n.frameIndex}:${n.name || n.placeholder || n.id}`)) return false;
+      if (n.value && !/^select|^choose|^pick|^--/i.test(n.value.trim())) return false;
+      const sig = `${n.name} ${n.placeholder}`;
+      if (/founded\s*year|\byear\b/i.test(sig)) return false;
+      if (!n.required && /\b(country|state|city|region|location|employee|team\s*size|funding|revenue|stage)\b/i.test(sig)) {
+        return false;
+      }
+      return true;
+    });
     if (comboNode) {
       const sig = `${comboNode.name} ${comboNode.placeholder}`.toLowerCase();
       const optionText = /pric/i.test(sig)
         ? materials.pricingModel || "Free"
         : /platform/i.test(sig)
           ? "Web"
-          : materials.primaryCategory || "Developer Tools";
+          : /country/i.test(sig)
+            ? "United States"
+            : materials.primaryCategory || "Developer Tools";
       return {
         type: "select_combobox",
         intent: `Select "${optionText}" in "${comboNode.name || "dropdown"}"`,
@@ -1473,7 +1615,11 @@ export class OpenBotRunController {
 
     // 5. Consent checkboxes
     const box = inputNodes.find(
-      (n) => n.role === "checkbox" && n.checked === false && /agree|terms|policy|confirm|accept|own|represent/i.test(n.name)
+      (n) =>
+        n.role === "checkbox" &&
+        n.checked === false &&
+        !filledNodeSignatures.has(this.stableFieldSignature(n)) &&
+        /agree|terms|policy|confirm|accept|own|represent/i.test(n.name)
     );
     if (box) {
       return { type: "check_box", intent: `Check consent box "${box.name.slice(0, 50)}"`, id: box.id, checked: true };
@@ -1499,26 +1645,27 @@ export class OpenBotRunController {
       };
     }
 
-    // 7. Submit button (strictly inside form or explicitly submit-labeled, NEVER header nav/footer/newsletter/cancel)
+    // 7. Submit button (strictly inside form or explicitly submit-labeled, NEVER header nav/footer/newsletter/cancel/add-tag)
     const buttons = obs.nodes.filter(
       (n) =>
         (n.role === "button" || n.type === "submit") &&
         !n.disabled &&
         (isAuthPage || !n.inHeader) &&
-        !/search|cancel|back|previous|cookie|decline|subscribe|newsletter|sponsor|advertise|autofill|import|upload|choose file|browse/i.test(n.name)
+        !/search|cancel|back|previous|cookie|decline|subscribe|newsletter|sponsor|advertise|auto[- ]?fill|import|upload|choose file|browse|add tag|add link|add image|add photo|add screenshot|add feature|add more|add another|add option/i.test(n.name)
     );
-    const submitLabelRe = isAuthPage
+    const strongSubmitRe = isAuthPage
       ? /\b(submit|send|continue|next|sign up|register|log in|sign in|create account)\b/i
-      : /\b(submit|send|publish|launch|create|post|continue|next|save|add|list|finish|review)\b/i;
-    const inFormSubmit = buttons.find(
-      (b) => b.inForm && (b.type === "submit" || submitLabelRe.test(b.name))
+      : /\b(submit|publish|launch|finish|complete|continue|next|send|post|list your|add tool|add product|add site|add startup)\b/i;
+    const submitLabelRe = isAuthPage
+      ? strongSubmitRe
+      : /\b(submit|send|publish|launch|create|post|continue|next|save|add|list|finish|complete|review)\b/i;
+    const inFormPrimary = buttons.find(
+      (b) => b.inForm && (b.type === "submit" || strongSubmitRe.test(b.name))
     );
-    const fallbackSubmit = buttons.find((b) =>
-      (isAuthPage
-        ? /\b(sign up|register|log in|sign in|continue|submit)\b/i
-        : /\b(submit|publish|launch|add tool|add product|add site|continue|next|finish)\b/i
-      ).test(b.name)
+    const inFormSubmit = inFormPrimary || buttons.find(
+      (b) => b.inForm && submitLabelRe.test(b.name)
     );
+    const fallbackSubmit = buttons.find((b) => strongSubmitRe.test(b.name));
     const submitBtn = inFormSubmit || fallbackSubmit;
 
     if (submitBtn) {

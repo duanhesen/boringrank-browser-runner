@@ -26,6 +26,9 @@ export interface ReceiptJudgeInput {
   visibleErrors: string[];
   invalidFormFieldCount: number;
   remainingRequiredEmptyCount: number;
+  remainingEmptyFormFieldCount?: number;
+  hasVisibleSubmitButton?: boolean;
+  beforeSubmitButtonLabel?: string;
   networkRequests: NetworkRequestRecord[];
   beforeScreenshotBase64?: string | null;
   afterScreenshotBase64?: string | null;
@@ -62,6 +65,9 @@ const VALIDATION_ERROR_RE =
 
 const CONFIRMED_SUBMIT_RE =
   /thank(s| you)[\s!.,]*(for submitting|for your submission|we['’]?ve received)?|merci[\s!.,]*(your submission|pour)?|successfully submitted|submission (has been )?(received|submitted|recorded)|we['’]?ve got it|under review|pending (editorial )?review|in (the )?(review )?queue|added to (the )?(directory|queue|list)|will review (your|it)|submitted successfully|your (tool|product|startup|site|listing) has been (submitted|added|received)|已收录|提交成功|感谢提交/i;
+
+const WIZARD_STEP_TEXT_RE =
+  /\b(step\s*[2-9]|optional\s+fields?|additional\s+details|discovery\s+details|almost\s+done|final\s+step|last\s+step|review\s+(your\s+)?(submission|listing|details|profile)|add\s+(tags|categories|images|media|details|links|discovery))\b/i;
 
 export function filterRealSubmissionPosts(requests: NetworkRequestRecord[]): NetworkRequestRecord[] {
   return requests.filter((r) => {
@@ -191,6 +197,9 @@ Reply strictly as JSON: {"verdict":"...","confidence":0.0,"receiptText":"exact s
         visibleErrors: input.visibleErrors,
         invalidFormFieldCount: input.invalidFormFieldCount,
         remainingRequiredEmptyCount: input.remainingRequiredEmptyCount,
+        remainingEmptyFormFieldCount: input.remainingEmptyFormFieldCount ?? input.remainingRequiredEmptyCount,
+        hasVisibleSubmitButton: Boolean(input.hasVisibleSubmitButton),
+        beforeSubmitButtonLabel: input.beforeSubmitButtonLabel || "",
         realSubmitPosts: filteredSubmitPosts.slice(-6),
       }),
     });
@@ -231,16 +240,27 @@ Reply strictly as JSON: {"verdict":"...","confidence":0.0,"receiptText":"exact s
     !/error|fail|login|signin|sign-in|register|signup|checkout|stripe|pricing|privacy|terms|about|blog/i.test(input.afterUrl);
   const hasNewSuccessText = CONFIRMED_SUBMIT_RE.test(newlyAppearedText);
 
+  const remainingEmptyAll = input.remainingEmptyFormFieldCount ?? input.remainingRequiredEmptyCount;
+  const clickedNextLike = /\b(next|continue|proceed|step\s*\d)\b/i.test(input.beforeSubmitButtonLabel || "");
+  const looksLikeWizardStep =
+    input.remainingRequiredEmptyCount > 0 ||
+    (remainingEmptyAll > 0 &&
+      (Boolean(input.hasVisibleSubmitButton) || WIZARD_STEP_TEXT_RE.test(newlyAppearedText) || clickedNextLike)) ||
+    (WIZARD_STEP_TEXT_RE.test(newlyAppearedText) && Boolean(input.hasVisibleSubmitButton));
+
   if (
     !hasExplicitErrorText &&
-    input.remainingRequiredEmptyCount > 0 &&
+    looksLikeWizardStep &&
     !hasNewSuccessText &&
     (newlyAppearedText.length > 15 || urlChangedCleanly)
   ) {
     return {
       verdict: "wizard_next_step",
       confidence: 0.85,
-      receiptText: `Advanced to next form step (${input.remainingRequiredEmptyCount} required fields remaining)`,
+      receiptText:
+        input.remainingRequiredEmptyCount > 0
+          ? `Advanced to next form step (${input.remainingRequiredEmptyCount} required fields remaining)`
+          : `Advanced to next form step (${remainingEmptyAll} optional/remaining fields, ready for final submit)`,
       usedVisionJudge: false,
       filteredSubmitPosts,
     };

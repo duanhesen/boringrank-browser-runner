@@ -111,6 +111,9 @@ const FRAME_EXTRACT_SCRIPT = `((startId, maxNodes, frameIndex, frameUrl, offsetX
   }
 
   function getAccessibleName(el) {
+    const tag = el.tagName.toLowerCase();
+    const elType = (el.getAttribute("type") || "").toLowerCase();
+    const elRole = (el.getAttribute("role") || "").toLowerCase();
     const aria = (el.getAttribute("aria-label") || "").trim();
     if (aria) return aria;
     const labelledBy = el.getAttribute("aria-labelledby");
@@ -118,6 +121,13 @@ const FRAME_EXTRACT_SCRIPT = `((startId, maxNodes, frameIndex, frameUrl, offsetX
       const rootNode = el.getRootNode && el.getRootNode().getElementById ? el.getRootNode() : document;
       const txt = labelledBy.split(/\\s+/).map(id => rootNode.getElementById(id)?.textContent || "").join(" ").trim();
       if (txt) return txt;
+    }
+    // Buttons, links, options, and submit inputs MUST use their own text/value — NEVER a preceding sibling label/div!
+    if (tag === "button" || tag === "a" || elRole === "button" || elRole === "option") {
+      return (el.textContent || el.getAttribute("value") || el.getAttribute("title") || "").replace(/\\s+/g, " ").trim();
+    }
+    if (tag === "input" && (elType === "submit" || elType === "button")) {
+      return (el.getAttribute("value") || el.getAttribute("title") || "").trim();
     }
     const id = el.getAttribute("id");
     if (id) {
@@ -136,8 +146,7 @@ const FRAME_EXTRACT_SCRIPT = `((startId, maxNodes, frameIndex, frameUrl, offsetX
       const t = (prev.textContent || "").replace(/\\s+/g, " ").trim();
       if (t && t.length <= 100) return t;
     }
-    const tag = el.tagName.toLowerCase();
-    const isFile = tag === "input" && (el.getAttribute("type") || "").toLowerCase() === "file";
+    const isFile = tag === "input" && elType === "file";
     if (isFile) {
       let cur = el.parentElement;
       for (let d = 0; d < 4 && cur && cur.tagName.toLowerCase() !== "form"; d++) {
@@ -158,12 +167,6 @@ const FRAME_EXTRACT_SCRIPT = `((startId, maxNodes, frameIndex, frameUrl, offsetX
         const t = lblNode.textContent.replace(/\\s+/g, " ").trim();
         if (t && t.length <= 120) return t;
       }
-    }
-    if (tag === "button" || tag === "a" || el.getAttribute("role") === "button" || el.getAttribute("role") === "option") {
-      return (el.textContent || el.getAttribute("value") || "").replace(/\\s+/g, " ").trim();
-    }
-    if (tag === "input" && (el.getAttribute("type") === "submit" || el.getAttribute("type") === "button")) {
-      return (el.getAttribute("value") || "").trim();
     }
     return (el.getAttribute("placeholder") || el.getAttribute("name") || "").trim();
   }
@@ -386,6 +389,11 @@ const FRAME_EXTRACT_SCRIPT = `((startId, maxNodes, frameIndex, frameUrl, offsetX
     const badSubdomain = /^(news|blog|docs|help|support|status|careers|jobs|investor|ir|press|shop|store)\\./i;
     const seenSub = new Set();
     const seenAuth = new Set();
+    let curNormKey = "";
+    try {
+      const cu = new URL(window.location.href);
+      curNormKey = cu.hostname.toLowerCase().replace(/^www\\./, "") + cu.pathname.toLowerCase().replace(/\\/+$/, "");
+    } catch {}
     for (const a of Array.from(document.querySelectorAll("a[href]"))) {
       const hrefAttr = a.getAttribute("href") || "";
       if (!hrefAttr || hrefAttr.startsWith("#") || hrefAttr.startsWith("mailto:") || hrefAttr.startsWith("javascript:")) continue;
@@ -400,10 +408,11 @@ const FRAME_EXTRACT_SCRIPT = `((startId, maxNodes, frameIndex, frameUrl, offsetX
       if (host !== rootDom && !host.endsWith("." + rootDom)) continue;
       if (badSubdomain.test(host)) continue;
 
+      const normKey = host + pathname.replace(/\\/+$/, "");
       const text = (a.textContent || "").replace(/\\s+/g, " ").trim();
       const textLow = text.toLowerCase();
 
-      if (!seenSub.has(abs)) {
+      if (!seenSub.has(abs) && normKey !== curNormKey) {
         let score = 0;
         if (/\\/(submit|submit-tool|submit-site|submit-product|submit-startup|add-tool|add-site|add-product|add-listing|add-app|list-your|launch|suggest|new-listing)/i.test(pathname)) score += 60;
         if (/^(submit|submit a|submit your|add tool|add product|add site|add listing|add app|list your|launch|suggest a|get listed)/i.test(textLow)) score += 50;
@@ -435,32 +444,39 @@ const FRAME_EXTRACT_SCRIPT = `((startId, maxNodes, frameIndex, frameUrl, offsetX
     sameDomainAuthLinks.sort((a, b) => b.score - a.score);
   }
 
-  // Login / OTP / OAuth-only detection
+  // Login / OTP / OAuth-only detection (including post-submit login modals over form inputs)
   const urlNow = window.location.href;
   const hasPasswordField = nodes.some(n => n.type === "password");
   const hasOtpField = nodes.some(n => /\\b(otp|2fa|two[- ]?factor|verification[- ]?code|authenticator|one[- ]?time)\\b/i.test(n.name + " " + n.placeholder));
   const nonAuthInputs = nodes.filter(n => ["textbox", "combobox", "file"].includes(n.role) && n.type !== "password");
   const isLoginUrl = /\\/(login|signin|sign-in|auth|oauth|register|signup|sign-up|sso)(\\/|\\?|$)|accounts\\.google\\.com|github\\.com\\/login/i.test(urlNow);
-  const mentionsLogin = /sign in to (submit|continue|add|list)|log in to (submit|continue|add|list)|login required|must be logged in|create an account to submit|please sign in|continue with google|continue with github/i.test(bodyText);
+  const mentionsLogin = /sign in to (submit|continue|add|list)|log in to (submit|continue|add|list)|please continue by logging in|continue by logging in|please (log|sign) in|login required|must be logged in|create an account to submit|continue with google|continue with github/i.test(bodyText);
   const hasOauthButtons = nodes.some(n => /(continue|sign in|log in) with (google|github|x|twitter|apple|discord)/i.test(n.name));
-  const loginDetected = isLoginUrl || (hasPasswordField && nonAuthInputs.length <= 3) || hasOtpField || (mentionsLogin && nonAuthInputs.length < 2);
-  const oauthOnly = loginDetected && hasOauthButtons && !hasPasswordField && !nodes.some(n => n.type === "email");
+  const hasSignInToSubmitBtn = nodes.some(n => (n.role === "button" || n.type === "submit") && /\\b(sign|log)[- ]?in\\s+to\\s+(submit|publish|list|continue)\\b/i.test(n.name));
+  const loginModalEl = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], .modal, [class*="modal" i]'))
+    .find(m => isVisible(m) && /(please continue by logging in|continue with google|continue with github|sign in to|log in to|login required|create an account)/i.test(m.textContent || "")) || null;
+  const hasVisibleLoginModal = Boolean(loginModalEl);
+  const hasOauthOverlay = hasOauthButtons && /please continue by logging in|continue by logging in|log in to continue|sign in to continue|please sign in|please log in|login required|sign in to submit|log in to submit/i.test(bodyText);
+  const loginDetected = isLoginUrl || (hasPasswordField && nonAuthInputs.length <= 3) || hasOtpField || hasVisibleLoginModal || hasOauthOverlay || hasSignInToSubmitBtn || (mentionsLogin && nonAuthInputs.length < 2);
+  const modalHasPassword = Boolean(loginModalEl && loginModalEl.querySelector('input[type="password"]'));
+  const oauthOnly = loginDetected && hasOauthButtons && !hasPasswordField && (hasVisibleLoginModal || hasOauthOverlay ? !modalHasPassword : !nodes.some(n => n.type === "email"));
   const loginBbox = loginDetected
-    ? firstVisibleBbox(['a[href*="google"]', 'button[class*="google" i]', 'a[href*="github"]', 'input[type="password"]', "form"])
+    ? firstVisibleBbox(['[role="dialog"]', '[aria-modal="true"]', 'a[href*="google"]', 'button[class*="google" i]', 'a[href*="github"]', 'input[type="password"]', "form"])
     : null;
 
-  // Paid-only wall detection
+  // Paid-only wall detection (supports "One Time Fee" with space, pricing cards with 0 form inputs, and avoids incidental "free" text in navbar/footer)
   const pricesUsd = Array.from(new Set(
     Array.from(bodyText.matchAll(/\\$\\s?(\\d{1,4}(?:\\.\\d{1,2})?)/g))
       .map(m => Number(m[1]))
       .filter(n => Number.isFinite(n) && n > 0 && n <= 2000)
   )).sort((a, b) => a - b);
-  const mentionsFree = /\\bfree\\b|\\$0\\b|free listing|free submission|free tier|standard queue|standard submission|免费/i.test(bodyText);
+  const mentionsFree = /\\$0\\b|free listing|free submission|free tier|free plan|submit for free|list for free|standard (free )?queue|standard submission|no fee|免费提交|免费收录/i.test(bodyText);
   const hasCheckoutUrl = /checkout\\.stripe\\.com|buy\\.stripe\\.com|lemonsqueezy\\.com|paddle\\.com/i.test(urlNow);
-  const mentionsPaid = hasCheckoutUrl || /submission fee|paid listing|one-time fee|review and pay|pay now|credit card|card number|complete payment/i.test(bodyText);
-  const paywallDetected = hasCheckoutUrl || (pricesUsd.length > 0 && mentionsPaid && !mentionsFree);
+  const hasHardCheckout = hasCheckoutUrl || /credit card|card number|complete payment|review and pay|pay now to submit/i.test(bodyText);
+  const mentionsPaid = hasHardCheckout || /submission fee|paid listing|one[- ]?time fee|pay now|basic plan|pro plan|featured plan|sponsored listing|fast[- ]?track fee|proceed to (checkout|payment)/i.test(bodyText);
+  const paywallDetected = hasHardCheckout || (pricesUsd.length > 0 && !mentionsFree && nonAuthInputs.length < 2 && (mentionsPaid || /\\b(plan|pricing|fee|checkout|pay)\\b/i.test(bodyText)));
   const paywallBbox = paywallDetected
-    ? firstVisibleBbox(['a[href*="stripe"]', 'button[class*="pay" i]', 'button[class*="checkout" i]', "form"])
+    ? firstVisibleBbox(['a[href*="stripe"]', 'button[class*="pay" i]', 'button[class*="checkout" i]', '[class*="pricing" i]', '[class*="plan" i]', "form"])
     : null;
 
   const manualOnlyNotice = /manual submission only|no automated submission|human submissions only/i.test(bodyText);
